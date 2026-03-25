@@ -1,0 +1,2 @@
+# Predicting-Student-Dropout-Risk-Using-Survival-Analysis-and-Deep-Learning-in-R
+Predicting Student Dropout Risk Using Survival Analysis and Deep Learning in R Data science offers a transformative, proactive solution. By analysing digital trace data from Virtual Learning Environments (VLEs)—including metrics such as clicks, login sessions, forum activity, and assignment submissions—alongside demographic attribute.
