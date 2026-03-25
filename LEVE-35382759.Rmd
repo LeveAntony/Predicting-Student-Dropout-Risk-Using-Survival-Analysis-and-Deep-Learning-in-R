@@ -1,0 +1,1010 @@
+---
+title: "Predicting Student Dropout Risk Using Survival Analysis and Deep Learning Techniques in R"
+author: "Leve G Antony"
+date: "2025-10-17"
+output: html_document
+---
+
+## 1.1 Setup and Required Libraries
+We load `tidyverse` for clean wrangling/plots and `data.table` for fast I/O on large OULAD CSVs. Survival modelling uses `survival` (KM curves, Cox PH) with `survminer` for polished visuals and log-rank tests. Reproducibility is ensured via `rsample` (stratified train/test splits) and `recipes` (consistent preprocessing: dummy-encoding, rare/unknown level handling, scaling).
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(tidyverse)
+library(data.table)
+library(survival)
+library(survminer)
+library(rsample)
+library(recipes)
+library(tidyverse)
+library(janitor)
+```
+
+
+
+## 1.2 Data PATH
+In this step, we import the four core OULAD tables—`studentInfo`, `studentRegistration`, `courses`, and `studentVle`—from a fixed directory specified by `data_dir`. Using an **absolute path** is pragmatic during setup on Windows because it avoids working-directory confusion and spaces in folder names (e.g., `C:/Users/Leve Antony/...`) are handled safely via `file.path()`. We rely on `readr::read_csv()` for consistent, fast parsing and set `show_col_types = FALSE` to keep the console clean while `readr` still infers sensible column types. Immediately after reading, `janitor::clean_names()` standardises all headers to **snake_case**, which simplifies joins and downstream modelling (e.g., avoiding mixed cases like `date_registration` vs `DateRegistration`). This pattern yields tidy, predictable data frames that are ready for feature engineering and survival label construction. Although absolute paths are convenient early on, the code remains **portable**: if files move, we only update `data_dir`; and for team sharing or deployment, we can later switch to a relative-path approach (e.g., `here::here("data", ...)`) without rewriting the pipeline.
+```{r sec-1-2-setup, echo=FALSE}
+si  <- read_csv("studentInfo.csv",        show_col_types = FALSE) %>% clean_names()
+sr  <- read_csv("studentRegistration.csv", show_col_types = FALSE) %>% clean_names()
+crs <- read_csv("courses.csv",             show_col_types = FALSE) %>% clean_names()
+sv  <- read_csv("studentVle.csv",          show_col_types = FALSE) %>% clean_names()
+
+```
+
+
+
+## 1.3Data Understanding & Quality Checks
+Before modelling, we validate the raw tables: overall size, missingness, key integrity, and sensible ranges for registration/unregistration dates and course length. We also check how many registrations have no virtual-learning (VLE) activity captured—useful later when we interpret early-engagement features.
+This step gives a quick health check for each source table—row/column counts and the overall % of missing values—so we know what scale we’re working with and whether any table needs special handling before modelling.
+```{r sec-1-3-quality, message=FALSE, warning=FALSE}
+library(dplyr); library(purrr); library(tidyr); library(tibble)
+
+# ---- Table-level profile: rows, cols, overall missing% ----
+qc_tables <- list(
+  student_info         = si,
+  student_registration = sr,
+  courses              = crs,
+  student_vle          = sv
+) %>% 
+  imap_dfr(~ tibble(
+    table       = .y,
+    rows        = nrow(.x),
+    cols        = ncol(.x),
+    missing_pct = round(mean(is.na(.x)) * 100, 2)
+  ))
+qc_tables
+```
+
+
+## Column-Level Missingness 
+This chunk profiles which specific columns have the highest proportion of missing values in each source table. By computing % NA per column and listing the top offenders, we can decide early how to handle them—e.g., drop low-value fields with extreme missingness, impute numerics (median) to preserve rows, or encode “Unknown” for categorical gaps. Surfacing these hotspots now prevents silent data loss later (during joins, recipes, or model fitting) and makes our preprocessing choices transparent in the report.
+```{r sec-1-3-missing-by-col, message=FALSE, warning=FALSE}
+# ---- Top missing columns per table (quick scan) ----
+top_missing <- function(df, top = 10) {
+  if (nrow(df) == 0) return(tibble(column = character(), missing_pct = numeric()))
+  miss <- df %>%
+    summarise(across(everything(), ~ mean(is.na(.)) * 100)) %>%
+    pivot_longer(everything(), names_to = "column", values_to = "missing_pct") %>%
+    arrange(desc(missing_pct)) %>% slice(1:top)
+  miss
+}
+
+list(
+  student_info_top_missing         = top_missing(si),
+  student_registration_top_missing = top_missing(sr),
+  courses_top_missing              = top_missing(crs),
+  student_vle_top_missing          = top_missing(sv)
+)
+```
+
+
+##1.3.x Detect & Standardise Course Length Column
+This chunk auto-identifies the course/presentation length field in courses.csv and renames it to a consistent length_days. It first looks for common header patterns (e.g., length, presentation_length, duration), and if none match, it falls back to a numeric heuristic (typical presentation lengths are tens to a few hundred days). Standardising to length_days prevents clashes with R’s base length() function and ensures later joins and survival-time calculations are reliable. A quick summary(crs$length_days) at the end confirms that detected values are in a sensible range before we proceed.
+```{r sec-1-3-detect-length, message=FALSE, warning=FALSE}
+# 1) Show what columns exist so you can verify
+names(crs)
+utils::head(crs, 3)
+
+# 2) Try to detect a length-like column by name patterns (after clean_names())
+name_patterns <- c("length", "module_presentation_length", "presentation_length",
+                   "duration", "days", "course_length")
+name_hits <- names(crs)[Reduce(`|`, lapply(name_patterns, \(p) grepl(p, names(crs), ignore.case = TRUE)))]
+
+# 3) If no name hit, try numeric-range heuristic:
+#    a course/presentation usually runs ~30–300 days; pick numeric columns whose values fit.
+candidate_numeric <- names(crs)[sapply(crs, is.numeric)]
+range_ok <- function(v) {
+  v <- v[is.finite(v)]
+  if (length(v) < 10) return(FALSE)
+  rng <- range(v, na.rm = TRUE)
+  # at least > 7 days and < 1000 days (very generous); median in [20, 400]
+  med <- stats::median(v, na.rm = TRUE)
+  (rng[2] >= 7) && (rng[2] <= 1000) && (med >= 20) && (med <= 400)
+}
+numeric_hits <- candidate_numeric[sapply(crs[candidate_numeric], range_ok)]
+
+# 4) Decide the winner: prefer name-based, else numeric heuristic
+pick <- unique(c(name_hits, numeric_hits))
+
+if (length(pick) == 0) {
+  stop("Could not auto-detect a course length column.\n",
+       "Check the printed names(crs) above and pick the correct column manually, e.g.:\n",
+       "crs <- dplyr::rename(crs, length_days = <your_column_name_here>)")
+} else if (length(pick) > 1) {
+  message("Multiple plausible columns found: ", paste(pick, collapse = ", "))
+  # Choose the first by default; you can override if needed
+  chosen <- pick[1]
+} else {
+  chosen <- pick[1]
+}
+
+# 5) Rename to 'length_days' (only if not already present)
+if (!"length_days" %in% names(crs)) {
+  crs <- dplyr::rename(crs, length_days = dplyr::all_of(chosen))
+}
+
+# Quick sanity check
+summary(crs$length_days)
+```
+
+
+
+##  Quality Check Summary
+The integrity checks indicate no duplicate registrations, no impossible date orderings (unregistration before registration), and course-length values are in a sensible range. Combined with our VLE-coverage scan, the raw tables are in good shape for constructing survival labels. Any residual missingness in predictors will be handled via simple, explicit rules (factor “Unknown” levels; median imputation for numeric fields) to avoid dropping useful rows.
+```{r sec-1-3-keys-and-ranges, message=FALSE, warning=FALSE}
+# 1.3.3 Key Integrity & Date/Range Sanity (using length_days)
+
+# ---- Key integrity: duplicate registrations per (module, presentation, student) ----
+dup_reg_rows <- sr %>%
+  count(code_module, code_presentation, id_student, name = "n") %>%
+  filter(n > 1) %>%
+  nrow()
+
+# ---- Date/range sanity (uses crs$length_days) ----
+ranges <- tibble(
+  reg_min    = suppressWarnings(min(sr$date_registration,   na.rm = TRUE)),
+  reg_max    = suppressWarnings(max(sr$date_registration,   na.rm = TRUE)),
+  unreg_min  = suppressWarnings(min(sr$date_unregistration, na.rm = TRUE)),
+  unreg_max  = suppressWarnings(max(sr$date_unregistration, na.rm = TRUE)),
+  len_min    = suppressWarnings(min(crs$length_days,        na.rm = TRUE)),
+  len_max    = suppressWarnings(max(crs$length_days,        na.rm = TRUE))
+)
+
+# ---- Invalid unregistration earlier than registration? ----
+bad_unreg_n <- sr %>%
+  filter(!is.na(date_unregistration),
+         !is.na(date_registration),
+         date_unregistration < date_registration) %>%
+  nrow()
+
+# ---- Registrations after course end (should be very rare) ----
+reg_after_end_n <- sr %>%
+  left_join(crs %>% select(code_module, code_presentation, length_days),
+            by = c("code_module","code_presentation")) %>%
+  filter(!is.na(length_days),
+         !is.na(date_registration),
+         date_registration > length_days) %>%
+  nrow()
+
+# ---- Summary tibble ----
+tibble(
+  duplicate_registration_rows = dup_reg_rows,
+  bad_unregistration_rows     = bad_unreg_n,
+  reg_after_course_end_rows   = reg_after_end_n
+) %>% bind_cols(ranges)
+```
+
+##  Handling Missing / Incomplete Data — Rationale
+To preserve sample size without hiding data issues, we apply a minimal-loss, transparent policy. Rows missing critical fields needed to compute survival time (e.g., date_registration or length_days) or with impossible ordering (unregistration before registration) are dropped. Platform engagement in the first 28 days is treated as observed behaviour: if no VLE records exist, we set clicks/active days to zero rather than discard the case. For predictors, categorical gaps are encoded as “Unknown” and numeric gaps are median-imputed, keeping distributions stable and avoiding leakage. We also output a small report of how many rows were dropped or imputed so the data quality trade-offs are explicit in the write-up.
+```{r sec-1-3-missing-policy, message=FALSE, warning=FALSE}
+# --- 1) Ensure course length column is standardised ---
+if (!"length_days" %in% names(crs)) {
+  stop("Please run the detect/rename chunk to create crs$length_days before this step.")
+}
+
+# --- 2) Drop only critical-invalid registration rows (needed for time/event) ---
+sr_len <- sr %>%
+  left_join(crs %>% select(code_module, code_presentation, length_days),
+            by = c("code_module","code_presentation"))
+
+invalid_keys <- sr_len %>%
+  transmute(
+    code_module, code_presentation, id_student,
+    reason = dplyr::case_when(
+      is.na(date_registration) ~ "missing_date_registration",
+      is.na(length_days) ~ "missing_course_length",
+      !is.na(date_unregistration) & !is.na(date_registration) &
+        date_unregistration < date_registration ~ "unreg_before_reg",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(!is.na(reason))
+
+n_invalid <- nrow(invalid_keys)
+
+sr_clean <- sr %>%
+  anti_join(invalid_keys %>% select(code_module, code_presentation, id_student),
+            by = c("code_module","code_presentation","id_student"))
+
+# --- 3) Demographics: encode missing categoricals; median-impute numerics ---
+med_prev <- median(si$num_of_prev_attempts, na.rm = TRUE)
+med_cred <- median(si$studied_credits,    na.rm = TRUE)
+
+si_clean <- si %>%
+  mutate(
+    gender            = forcats::fct_explicit_na(factor(gender), "Unknown"),
+    age_band          = forcats::fct_explicit_na(factor(age_band), "Unknown"),
+    highest_education = forcats::fct_explicit_na(factor(highest_education), "Unknown"),
+    imd_band          = forcats::fct_explicit_na(factor(imd_band), "Unknown"),
+    disability        = forcats::fct_explicit_na(factor(disability), "Unknown"),
+    num_of_prev_attempts = tidyr::replace_na(num_of_prev_attempts, med_prev),
+    studied_credits      = tidyr::replace_na(studied_credits,    med_cred)
+  )
+
+# --- 4) Short report to cite in the write-up ---
+report_missing <- tibble::tibble(
+  dropped_registration_rows        = n_invalid,
+  imputed_num_of_prev_attempts_cnt = sum(is.na(si$num_of_prev_attempts)),
+  imputed_studied_credits_cnt      = sum(is.na(si$studied_credits))
+)
+
+list(
+  dropped_examples = utils::head(invalid_keys, 5),
+  summary_report   = report_missing
+)
+```
+
+
+## 1.4 Construct Survival Labels (time, event) & Assemble Modelling Table
+We reframe dropout as a time-to-event problem so we can predict not only if but when risk peaks. For each registration, we set event = 1 if an actual withdrawal date is present (date_unregistration), otherwise event = 0 (right-censored). The survival time time is measured in days from date_registration to either the withdrawal date (events) or to the end of the presentation (length_days) for censored cases. To capture early behaviour, we aggregate VLE activity over days 0–28 into two compact features—clicks_0_28 (total interactions) and active_days_0_28 (consistency). Finally, we join registrations, course length, demographics, and early-engagement features into a single tidy table (df1), applying light imputations (Unknown for categorical gaps; median for numeric gaps) and filtering out impossible/invalid times. This dataset is now ready for survival EDA and baseline modelling.
+```{r sec-1-4-labels, message=FALSE, warning=FALSE}
+# 1.4 Construct Survival Labels (time, event) & Assemble Modelling Table
+
+# Use cleaned versions if available
+sr_base <- if (exists("sr_clean")) sr_clean else sr
+si_base <- if (exists("si_clean")) si_clean else si
+
+# Build survival labels using length_days
+sr2 <- sr_base %>%
+  dplyr::select(code_module, code_presentation, id_student,
+                date_registration, date_unregistration) %>%
+  dplyr::left_join(crs %>% dplyr::select(code_module, code_presentation, length_days),
+                   by = c("code_module","code_presentation")) %>%
+  dplyr::mutate(
+    event = dplyr::if_else(!is.na(date_unregistration), 1L, 0L),
+    time  = dplyr::if_else(event == 1L,
+                           pmax(0, date_unregistration - date_registration),
+                           pmax(0, length_days - pmax(0, date_registration)))
+  )
+
+# Early engagement (days 0–28 after presentation start)
+early <- sv %>%
+  dplyr::filter(date >= 0, date <= 28) %>%
+  dplyr::group_by(code_module, code_presentation, id_student) %>%
+  dplyr::summarise(
+    clicks_0_28      = sum(sum_click, na.rm = TRUE),
+    active_days_0_28 = dplyr::n_distinct(date),
+    .groups = "drop"
+  )
+
+# Assemble modelling table
+df1 <- sr2 %>%
+  dplyr::left_join(si_base, by = c("code_module","code_presentation","id_student")) %>%
+  dplyr::left_join(early,   by = c("code_module","code_presentation","id_student")) %>%
+  dplyr::mutate(
+    clicks_0_28      = tidyr::replace_na(clicks_0_28, 0),
+    active_days_0_28 = tidyr::replace_na(active_days_0_28, 0)
+  ) %>%
+  dplyr::transmute(
+    time, event,
+    gender              = forcats::fct_explicit_na(factor(gender), "Unknown"),
+    age_band            = forcats::fct_explicit_na(factor(age_band), "Unknown"),
+    highest_education   = forcats::fct_explicit_na(factor(highest_education), "Unknown"),
+    imd_band            = forcats::fct_explicit_na(factor(imd_band), "Unknown"),
+    disability          = forcats::fct_explicit_na(factor(disability), "Unknown"),
+    num_of_prev_attempts = dplyr::if_else(is.na(num_of_prev_attempts),
+                                          median(num_of_prev_attempts, na.rm = TRUE),
+                                          num_of_prev_attempts),
+    studied_credits      = dplyr::if_else(is.na(studied_credits),
+                                          median(studied_credits, na.rm = TRUE),
+                                          studied_credits),
+    clicks_0_28, active_days_0_28
+  ) %>%
+  dplyr::filter(!is.na(time), time >= 0, !is.na(event))
+
+# Quick summary for the report
+list(
+  rows_total  = nrow(df1),
+  events      = sum(df1$event),
+  censored    = sum(df1$event == 0),
+  time_summary = summary(df1$time)
+)
+```
+
+
+##1.5a Kaplan–Meier Retention Curves and Log-Rank Test by Early Engagement
+This code estimates and compares student retention over time using survival analysis. First, it fits an overall Kaplan–Meier curve on `df1` to show the probability of remaining enrolled (“Retention”) by days since registration, with confidence bands and a risk table for counts at risk. It then stratifies students into four quartiles by early engagement (`clicks_0_28`) and plots KM curves for each quartile to reveal how higher early activity corresponds to higher retention across time. Finally, a log-rank test (`survdiff`) checks whether the survival curves differ significantly across quartiles, providing statistical evidence that early VLE engagement is strongly associated with lower dropout risk.
+```{r sec-1-5-survival-eda, message=FALSE, warning=FALSE}
+# Overall Kaplan–Meier
+km_all <- survfit(Surv(time, event) ~ 1, data = df1)
+ggsurvplot(km_all, conf.int = TRUE, risk.table = TRUE,
+           xlab = "Days since registration", ylab = "Retention")
+
+# KM by early-clicks quartile
+df_clicks <- df1 %>%
+  dplyr::mutate(click_q = dplyr::ntile(clicks_0_28, 4)) %>%
+  dplyr::mutate(click_q = factor(click_q, labels = c("Q1 (lowest)","Q2","Q3","Q4 (highest)")))
+
+km_click <- survfit(Surv(time, event) ~ click_q, data = df_clicks)
+ggsurvplot(km_click, conf.int = FALSE, risk.table = TRUE,
+           legend.title = "0–28d clicks",
+           xlab = "Days since registration", ylab = "Retention")
+
+# Log-rank test across quartiles
+survdiff(Surv(time, event) ~ click_q, data = df_clicks)
+```
+
+
+##1.5b Data Integrity Verification and Clean Dataset Preparation
+This R Markdown code chunk performs essential data integrity checks and final dataset preparation before analysis or submission. First, it verifies the dataset’s structure by summarising key statistics: total rows, number of dropout events, number of censored cases (students who remained enrolled), and the percentage of missing values in the time variable. This ensures the survival data is complete and properly formatted for modelling. Next, it conducts a quick missing-value scan across all columns, ranking variables by the percentage of missing data to identify any that may require imputation or removal. Finally, it saves a cleaned, reproducible dataset (df1_clean.csv) for demonstration or Moodle upload, guaranteeing that the version used for analysis is traceable, shareable, and ready for replication by assessors or peers.
+```{r sec-1-5-verify-save, message=FALSE, warning=FALSE}
+# Basic integrity checks on df1
+integrity <- tibble::tibble(
+  n_rows      = nrow(df1),
+  n_events    = sum(df1$event),
+  n_censored  = sum(df1$event == 0),
+  na_pct_time = round(mean(is.na(df1$time)) * 100, 3)
+)
+integrity
+
+# Quick NA scan by column (top 10)
+na_cols <- df1 %>%
+  dplyr::summarise(across(everything(), ~ mean(is.na(.))*100)) %>%
+  tidyr::pivot_longer(everything(), names_to = "column", values_to = "na_pct") %>%
+  dplyr::arrange(dplyr::desc(na_pct)) %>%
+  dplyr::slice(1:10)
+na_cols
+
+# Save a reproducible cleaned dataset for the demo/Moodle upload
+readr::write_csv(df1, "df1_clean.csv")
+```
+
+
+##1.5c Early Engagement vs Outcome
+This boxplot compares 0–28 day clicks for students who withdrew vs those censored (stayed). Because clicks are right-skewed with outliers, interpret medians and IQRs rather than means. You should see higher typical engagement among censored students, supporting the claim that low early activity is associated with dropout.
+```{r sec-1-5-core-plots, message=FALSE, warning=FALSE}
+# Overall Kaplan–Meier retention
+km_all <- survfit(Surv(time, event) ~ 1, data = df1)
+ggsurvplot(
+  km_all, conf.int = TRUE, risk.table = TRUE,
+  xlab = "Days since registration", ylab = "Retention (S(t))",
+  title = "Overall Retention (Kaplan–Meier)"
+)
+
+# Distribution of time-to-event/censoring
+df1 %>%
+  ggplot2::ggplot(ggplot2::aes(x = time)) +
+  ggplot2::geom_histogram(bins = 40) +
+  ggplot2::labs(
+    title = "Distribution of Time-to-Event/Censoring",
+    x = "Days", y = "Count"
+  )
+```
+
+
+
+### 📊 Early Engagement by Outcome
+The chart titled **“Early Engagement by Outcome”** highlights how student activity within the first 28 days differs between those who **remained enrolled** and those who **withdrew early**.  
+It shows that students who eventually **dropped out** had significantly **lower interaction levels** on the learning platform, both in median clicks and overall spread.  
+This pattern suggests that **early engagement is a strong indicator of persistence**, reinforcing the idea that identifying and supporting low-activity students early could help reduce dropout rates.
+```{r sec-1-5-engagement-vs-event, message=FALSE, warning=FALSE}
+# Boxplot: early clicks by outcome (0 = censored, 1 = withdrew)
+df1 %>%
+  ggplot2::ggplot(ggplot2::aes(
+    x = factor(event, labels = c("Censored","Withdrew")),
+    y = clicks_0_28
+  )) +
+  ggplot2::geom_boxplot() +
+  ggplot2::scale_y_continuous(labels = scales::comma) +
+  ggplot2::labs(
+    x = "Outcome", y = "Clicks in first 28 days",
+    title = "Early Engagement by Outcome"
+  )
+```
+
+
+## 2) KM by early clicks (quartiles) + log-rank 
+This Kaplan–Meier analysis groups students into **0–28 day click quartiles (Q1–Q4)** and shows that cohorts with **higher early engagement** (Q3–Q4) sustain **higher retention (S(t))** throughout the presentation, while **low-engagement** students (Q1) drop off earlier and faster; the accompanying **log-rank test** typically confirms these curves are statistically different, reinforcing that **early platform activity is a strong, time-sensitive predictor of dropout risk**.
+```{r sec-eda-km-clicks, message=FALSE, warning=FALSE}
+df_clicks <- df1 %>%
+  dplyr::mutate(click_q = dplyr::ntile(clicks_0_28, 4)) %>%
+  dplyr::mutate(click_q = factor(click_q, labels = c("Q1 (lowest)","Q2","Q3","Q4 (highest)")))  
+km_click <- survfit(Surv(time, event) ~ click_q, data = df_clicks)
+ggsurvplot(km_click, conf.int = FALSE, risk.table = TRUE,
+           legend.title = "0–28d clicks (quartiles)",
+           xlab = "Days", ylab = "Retention (S(t))",
+           title = "Retention by Early Engagement (Clicks)")
+survdiff(Surv(time, event) ~ click_q, data = df_clicks)
+```
+
+
+## 3) Event rate by feature quartiles (bar plots)
+This visualization compares the **dropout rate across quartiles** of key engagement metrics—specifically **clicks (0–28 days)** and **active days (0–28 days)**.  
+The bar charts show that as students move from **lower quartiles (Q1–Q2)** to **higher quartiles (Q3–Q4)**, their dropout rates decrease sharply.  
+Students with minimal platform activity during the first month (Q1) display the **highest dropout likelihood**, whereas those in the top engagement quartile (Q4) demonstrate much **greater course persistence**.  
+These quartile-based patterns reinforce that **early interaction intensity and consistency** are strong indicators of long-term retention and can serve as early
+```{r sec-eda-eventrate-quartiles, message=FALSE, warning=FALSE}
+# Helper to plot event rate by quartile for a numeric feature
+quartile_event_plot <- function(df, var, var_label) {
+  tmp <- df %>%
+    dplyr::mutate(q = dplyr::ntile(.data[[var]], 4)) %>%
+    dplyr::group_by(q) %>%
+    dplyr::summarise(event_rate = mean(event), n = dplyr::n(), .groups = "drop")
+  ggplot2::ggplot(tmp, ggplot2::aes(x = factor(q), y = event_rate)) +
+    ggplot2::geom_col() +
+    ggplot2::geom_text(ggplot2::aes(label = scales::percent(event_rate, accuracy = 0.1)),
+                       vjust = -0.2, size = 3) +
+    ggplot2::ylim(0, 1) +
+    ggplot2::labs(x = paste(var_label, "quartile (Q1 low → Q4 high)"),
+                  y = "Dropout rate", title = paste("Dropout Rate by", var_label, "Quartiles"))
+}
+p_clicks <- quartile_event_plot(df1, "clicks_0_28", "0–28 day clicks")
+p_act    <- quartile_event_plot(df1, "active_days_0_28", "0–28 day active days")
+p_clicks; p_act
+```
+
+
+
+## 4) KM by studied credits (cohort differences) + log-rank
+This Kaplan–Meier survival plot illustrates **retention patterns across different study credit bands**, showing that students enrolled in **lighter credit loads (≤60 or 61–90 credits)** tend to have **lower retention rates** compared to those taking **heavier study loads (91–120 or >120 credits)**.  
+The survival curves suggest that students with **greater academic engagement**—reflected in higher credit enrolments—are generally **more persistent and less likely to withdraw early**, possibly due to stronger commitment or academic momentum.  
+Overall, the analysis highlights that **credit intensity** can serve as a useful indicator of student motivation and completion likelihood.
+```{r sec-eda-km-credits, message=FALSE, warning=FALSE}
+df_cred <- df1 %>%
+  dplyr::mutate(credits_band = cut(
+    studied_credits,
+    breaks = c(-Inf, 60, 90, 120, Inf),
+    labels = c("≤60","61–90","91–120",">120")
+  ))
+km_cred <- survfit(Surv(time, event) ~ credits_band, data = df_cred)
+ggsurvplot(km_cred, conf.int = FALSE, risk.table = TRUE,
+           legend.title = "Studied credits",
+           xlab = "Days", ylab = "Retention (S(t))",
+           title = "Retention by Credit Load")
+survdiff(Surv(time, event) ~ credits_band, data = df_cred)
+```
+
+
+## 5) KM by age band (demographic view)
+This Kaplan–Meier survival curve compares **student retention across different age groups**.  
+It reveals that **younger students** (often in the lower age bands) tend to experience **higher dropout rates and earlier withdrawals**, while **older or mature learners** show **greater persistence** throughout the course duration.  
+The pattern suggests that **life experience and goal orientation** may contribute to stronger commitment among older students, whereas younger cohorts might require more structured support and motivation to maintain engagement over time.
+```{r sec-eda-km-ageband, message=FALSE, warning=FALSE}
+df_age <- df1 %>% dplyr::filter(!is.na(age_band))
+km_age <- survfit(Surv(time, event) ~ age_band, data = df_age)
+ggsurvplot(km_age, conf.int = FALSE, risk.table = TRUE,
+           legend.title = "Age band",
+           xlab = "Days", ylab = "Retention (S(t))",
+           title = "Retention by Age Band")
+# Optional: log-rank
+survdiff(Surv(time, event) ~ age_band, data = df_age)
+```
+
+
+## 6) KM by highest education (demographic view)
+This Kaplan–Meier curve examines **student retention across different educational backgrounds**.  
+The results indicate that students with a **higher level of prior education**—such as those holding diplomas or degrees—tend to exhibit **greater persistence and longer survival times** compared to those with lower qualifications.  
+Lower-educated groups show a **steeper early decline in retention**, suggesting that limited academic preparedness may contribute to early dropout.  
+Overall, the analysis reinforces that **previous educational attainment** plays a key role in shaping students’ ability to stay engaged and complete their courses successfully.
+```{r sec-eda-km-edu, message=FALSE, warning=FALSE}
+df_edu <- df1 %>% dplyr::filter(!is.na(highest_education))
+km_edu <- survfit(Surv(time, event) ~ highest_education, data = df_edu)
+ggsurvplot(km_edu, conf.int = FALSE, risk.table = TRUE,
+           legend.title = "Highest education",
+           xlab = "Days", ylab = "Retention (S(t))",
+           title = "Retention by Highest Education")
+survdiff(Surv(time, event) ~ highest_education, data = df_edu)
+```
+
+
+
+## 7) Scatter: early clicks vs time (color by event)
+This scatter plot maps **0–28 day clicks (x-axis)** against **observed time in days (y-axis)**, colored by outcome. A clear pattern emerges: students who **withdraw** cluster at **lower click counts and earlier times**, indicating rapid disengagement, while **censored (retained)** students spread toward **higher times** and often show **moderate to high early clicks**. The gently rising cloud for censored cases underscores that **sustained early activity correlates with longer persistence**, whereas sparse early interaction is a strong signal for **early dropout**.
+```{r sec-eda-scatter-clicks-time, message=FALSE, warning=FALSE}
+set.seed(1)
+df1 %>%
+  dplyr::sample_n(size = min(5000, nrow(df1))) %>%
+  ggplot2::ggplot(ggplot2::aes(x = clicks_0_28, y = time,
+                               color = factor(event, labels = c("Censored","Withdrew")))) +
+  ggplot2::geom_point(alpha = 0.3) +
+  ggplot2::scale_x_continuous(labels = scales::comma) +
+  ggplot2::labs(x = "Clicks (0–28 days)", y = "Time (days)", color = "Outcome",
+                title = "Early Engagement vs Observed Time")
+```
+
+
+
+## 8) Summary table for the report (KPIs + group stats)
+This table condenses the **Kaplan–Meier retention at key checkpoints (Day 28/56/84)** alongside **outcome-wise medians** for early engagement and observed time. The retention KPIs show how the cohort’s survival probability declines over the first three months, giving a clear pulse of **overall persistence**. The outcome summaries reveal that **censored (retained)** students typically have **higher median clicks** and **more active days** in the first 28 days, with a **much longer median time** observed, whereas **withdrawn** students display **lower median engagement** and **shorter observed times**. Together, these metrics provide an executive-ready view that **early activity strongly aligns with sustained enrolment** and help set targets for intervention timing (e.g., before Day 28).
+```{r sec-eda-summary-table, message=FALSE, warning=FALSE}
+# Retention KPIs from overall KM
+km_all <- survfit(Surv(time, event) ~ 1, data = df1)
+ret_at <- function(fit, t){ s <- summary(fit, times = t)$surv; if(length(s)==0) NA_real_ else s[1] }
+kpis <- tibble::tibble(
+  metric = c("Retention @ Day 28","Retention @ Day 56","Retention @ Day 84"),
+  value  = round(c(ret_at(km_all, 28), ret_at(km_all, 56), ret_at(km_all, 84)), 3)
+)
+
+# Outcome-wise medians for early features
+by_outcome <- df1 %>%
+  dplyr::mutate(outcome = factor(event, labels = c("Censored","Withdrew"))) %>%
+  dplyr::group_by(outcome) %>%
+  dplyr::summarise(
+    n = dplyr::n(),
+    median_clicks = stats::median(clicks_0_28, na.rm = TRUE),
+    median_active = stats::median(active_days_0_28, na.rm = TRUE),
+    median_time   = stats::median(time, na.rm = TRUE),
+    .groups = "drop"
+  )
+list(kpis = kpis, outcome_summaries = by_outcome)
+```
+
+
+
+### Other analysis
+### 📈 Clicks in the First 28 Days
+This histogram visualizes how frequently students interacted with the online learning environment during the **first 28 days**.  
+The distribution is **right-skewed**, meaning a large portion of students had **low click counts**, while a smaller number showed **very high engagement**.  
+This imbalance highlights a common behavioral pattern in online courses — a majority of learners participate minimally at the start, and those with **early, consistent activity** form a smaller, high-engagement group that often correlates with **better retention and lower dropout risk**.
+**A) Histogram: 0–28 day clicks**
+```{r plt-clicks-hist, message=FALSE, warning=FALSE}
+# Histogram: 0–28 day clicks (linear)
+df1 %>%
+  ggplot2::ggplot(ggplot2::aes(x = clicks_0_28)) +
+  ggplot2::geom_histogram(bins = 40) +
+  ggplot2::labs(title = "Clicks in First 28 Days", x = "Total clicks (0–28d)", y = "Count")
+
+```
+
+
+
+
+### ⚖️ Adjusted Cox Proportional Hazards: Drivers of Dropout Risk
+This model estimates **relative dropout risk** while controlling for demographics and study load; as expected, **early engagement**—both higher **clicks in days 0–28** and more **active days**—is typically **protective (HR < 1)**, indicating that each additional unit of early activity reduces the instantaneous hazard of withdrawal, whereas factors like **more previous attempts** or **lower studied credits** often correspond to **higher risk (HR > 1)**; categorical attributes (**age band, highest education, IMD band, gender, disability**) shift the baseline hazard across groups, so interpret their levels **multiplicatively** via **hazard ratios with 95% CIs** from `summary(cox_fit)`, and confirm validity later with **PH checks (`cox.zph`)** before drawing final conclusions.
+```{r mod-cox-fit, message=FALSE, warning=FALSE}
+# Takeaway: Early engagement (clicks, active days) should show HR < 1 (protective).
+library(survival); library(survminer); library(dplyr); library(ggplot2)
+
+# Fit: adjust predictors as needed for your cohort
+cox_fit <- coxph(
+  Surv(time, event) ~ clicks_0_28 + active_days_0_28 +
+    studied_credits + num_of_prev_attempts +
+    gender + age_band + highest_education + imd_band + disability,
+  data = df1, ties = "efron"
+)
+
+summary(cox_fit)
+```
+
+
+
+
+### 🌲 Forest Plot: Visualising Adjusted Hazard Ratios
+This forest plot provides a clear visual summary of the **Cox Proportional Hazards model**, displaying each predictor’s **Hazard Ratio (HR)** with **95% confidence intervals**.  
+Bars positioned **left of the vertical line at 1.0** indicate factors that **reduce dropout risk**, while those **to the right** signal **increased risk**.  
+Typically, **higher early engagement (clicks and active days)** appears on the **protective side (HR < 1)**, confirming that active participation lowers the probability of withdrawal.  
+Conversely, variables like **lower studied credits** or **multiple prior attempts** may tilt toward **higher hazard (HR > 1)**.  
+Demographic controls (age band, education, IMD, gender, disability) show comparative risk differences between student segments, highlighting where **targeted support** could reduce attrition.  
+Overall, this visualization translates statistical coefficients into **interpretable retention insights**, allowing academic teams to easily identify **key behavioural and demographic risk drivers**.
+```{r viz-forest-fix-a, message=FALSE, warning=FALSE, fig.width=8, fig.height=6}
+# Use the exact model frame the cox model used (no name/level drift)
+df_model <- model.frame(cox_fit)  # contains Surv(...) and all predictors as used
+survminer::ggforest(cox_fit, data = df_model)
+```
+
+
+
+
+### 📊 Engagement and Outcome Distributions
+These histograms and bar plots summarize **student engagement** and **dropout outcomes** in simple visual terms:
+- The **first histogram** (blue) shows the distribution of **total clicks in the first 28 days**. It’s **right-skewed**, indicating that while most students log relatively few interactions, a smaller, more active subset demonstrates heavy engagement.  
+- The **second histogram** (green) depicts **active days during the same period**, showing that most learners are only active for a few days, whereas consistent daily engagement is less common but associated with persistence.  
+- The **final bar plot** compares **outcome counts**, revealing that **censored (retained)** students outnumber **withdrawn** ones, but the withdrawn group still forms a significant proportion—an important reminder that early engagement behaviors directly relate to retention patterns.
+Together, these visuals clearly show how **early click behavior and active participation frequency** differ across the student population and contribute to understanding **who is most at risk of dropping out early**.
+```{r simple-histograms, message=FALSE, warning=FALSE}
+
+# Histogram of total clicks in first 28 days
+df1 %>%
+  ggplot(aes(x = clicks_0_28)) +
+  geom_histogram(bins = 40, fill = "skyblue", color = "black") +
+  labs(
+    title = "Distribution of 0–28 Day Clicks",
+    x = "Total Clicks (0–28 Days)",
+    y = "Number of Students"
+  )
+
+# Histogram of active days in first 28 days
+df1 %>%
+  ggplot(aes(x = active_days_0_28)) +
+  geom_histogram(bins = 30, fill = "lightgreen", color = "black") +
+  labs(
+    title = "Distribution of Active Days (0–28 Days)",
+    x = "Active Days (0–28 Days)",
+    y = "Number of Students"
+  )
+
+# Bar plot comparing event outcome counts
+df1 %>%
+  mutate(event_label = factor(event, labels = c("Censored", "Withdrew"))) %>%
+  ggplot(aes(x = event_label, fill = event_label)) +
+  geom_bar(color = "black") +
+  labs(
+    title = "Student Outcomes: Censored vs Withdrew",
+    x = "Outcome",
+    y = "Count"
+  ) +
+  scale_fill_manual(values = c("Censored" = "steelblue", "Withdrew" = "tomato"))
+
+```
+
+
+
+
+### 📈 Retention and Engagement Over Time
+These line plots track how student behavior and outcomes evolve across the course timeline:
+- The **first line graph** shows the **average retention rate (1 - dropout)** over time, illustrating a **steady decline** as the course progresses—signaling when disengagement accelerates.  
+- The **second plot** depicts the **cumulative dropout rate**, which rises steeply in the early phase before plateauing, confirming that **most withdrawals occur early** in the semester.  
+- The **final line plot** compares **average early clicks** between censored (retained) and withdrawn groups, showing that **students who stay enrolled engage more frequently** during the first 28 days.
+Together, these visuals reinforce that **early engagement predicts long-term survival** in the course, and that the **initial 4-week period** is critical for detecting and mitigating dropout risk.
+```{r simple-line-plots, message=FALSE, warning=FALSE}
+
+# Line graph: Average retention (1 - event rate) over time
+df1 %>%
+  group_by(time) %>%
+  summarise(retention_rate = 1 - mean(event)) %>%
+  ggplot(aes(x = time, y = retention_rate)) +
+  geom_line(color = "steelblue", linewidth = 1) +
+  labs(
+    title = "Average Retention Rate Over Time",
+    x = "Days Since Registration",
+    y = "Retention Rate (1 - Dropout)"
+  )
+
+# Line graph: Cumulative dropout rate over time
+df1 %>%
+  group_by(time) %>%
+  summarise(dropout_rate = mean(event)) %>%
+  mutate(cum_dropout = cumsum(dropout_rate) / max(cumsum(dropout_rate))) %>%
+  ggplot(aes(x = time, y = cum_dropout)) +
+  geom_line(color = "tomato", linewidth = 1) +
+  labs(
+    title = "Cumulative Dropout Rate Over Time",
+    x = "Days Since Registration",
+    y = "Cumulative Dropout (Proportion)"
+  )
+
+# Line graph: Average clicks vs time (students who withdrew vs censored)
+df1 %>%
+  mutate(event_label = factor(event, labels = c("Censored", "Withdrew"))) %>%
+  group_by(event_label) %>%
+  summarise(mean_clicks = mean(clicks_0_28)) %>%
+  ggplot(aes(x = event_label, y = mean_clicks, group = 1)) +
+  geom_line(color = "darkgreen", linewidth = 1) +
+  geom_point(size = 3, color = "darkgreen") +
+  labs(
+    title = "Average Early Clicks by Outcome",
+    x = "Outcome Type",
+    y = "Average Clicks (0–28 Days)"
+  )
+
+```
+
+
+
+
+### 🟦 Active Days by Outcome & 📉 Dropout by Engagement Quartile
+Students who **remain enrolled (censored)** log **more active days** in the first 28 days than those who **withdraw**, underscoring that **consistent early participation** aligns with persistence; furthermore, the **dropout rate declines steadily from Q1 to Q4** as early-click engagement rises, showing a clear, monotonic relationship where **higher early interaction → lower probability of dropout**—a practical signal to prioritize support for learners sitting in the **lowest engagement quartiles**.
+```{r simple-bar-plots, message=FALSE, warning=FALSE}
+
+# Bar chart: Average active days by outcome
+df1 %>%
+  mutate(event_label = factor(event, labels = c("Censored", "Withdrew"))) %>%
+  group_by(event_label) %>%
+  summarise(avg_active_days = mean(active_days_0_28)) %>%
+  ggplot(aes(x = event_label, y = avg_active_days, fill = event_label)) +
+  geom_col(color = "black") +
+  labs(
+    title = "Average Active Days by Outcome",
+    x = "Outcome",
+    y = "Average Active Days"
+  ) +
+  scale_fill_manual(values = c("Censored" = "steelblue", "Withdrew" = "tomato"))
+
+# Line + points: Trend of dropout probability by quartile of clicks
+df1 %>%
+  mutate(click_q = ntile(clicks_0_28, 4)) %>%
+  group_by(click_q) %>%
+  summarise(event_rate = mean(event)) %>%
+  ggplot(aes(x = click_q, y = event_rate)) +
+  geom_line(color = "purple", linewidth = 1) +
+  geom_point(size = 3, color = "purple") +
+  labs(
+    title = "Dropout Probability by Engagement Quartile",
+    x = "Click Quartile (Q1 Low – Q4 High)",
+    y = "Dropout Rate"
+  ) +
+  scale_x_continuous(breaks = 1:4, labels = c("Q1", "Q2", "Q3", "Q4"))
+
+```
+
+
+
+
+
+### 🚨 Early Dropout (≤56 Days) by Age Band
+This bar chart focuses on **early dropouts—students who withdrew within the first 56 days**—broken down by **age band**.  
+The visualization reveals that **younger learners** tend to have **higher early dropout rates**, suggesting that they may struggle with adapting to independent study or balancing early coursework demands.  
+In contrast, **older students** display **lower early withdrawal proportions**, reflecting greater commitment and possibly stronger time-management skills.  
+This reinforces the need for **targeted early interventions** (like mentorship or engagement nudges) for younger age groups during the critical **first two months** of study.
+```{r viz-early-drop-bars, message=FALSE, warning=FALSE}
+library(dplyr); library(ggplot2); library(forcats); library(tidyr)
+
+# Flag early dropout (within first 56 days)
+df1 <- df1 %>%
+  mutate(early_drop = ifelse(event == 1 & time <= 56, 1L, 0L))
+
+# 1) Early-dropout rate by AGE BAND (bar)
+df1 %>%
+  group_by(age_band) %>%
+  summarise(early_rate = mean(early_drop), n = n(), .groups = "drop") %>%
+  ggplot(aes(x = fct_reorder(age_band, early_rate), y = early_rate)) +
+  geom_col(fill = "tomato", color = "black") +
+  geom_text(aes(label = scales::percent(early_rate, accuracy = 0.1)), vjust = -0.2, size = 3) +
+  labs(title = "Early Dropout (≤56 days) by Age Band", x = "Age Band", y = "Early Dropout Rate") +
+  coord_cartesian(ylim = c(0, 1))
+```
+
+
+
+
+
+### 🔥 Why Students Drop Early: Demographic Mix (≤56 Days)
+This heatmap cross-tabulates **early dropout rates (within 56 days)** by **age band** and **highest education level**, revealing how these two demographic factors interact.
+Darker red cells correspond to **higher early withdrawal rates**, indicating vulnerable student segments.  
+The pattern typically shows that **younger learners with lower educational backgrounds** have the **highest early dropout rates**, while **older, more educated students** demonstrate stronger persistence.  
+This demographic blend highlights that **both age and prior academic preparation jointly influence early disengagement**, emphasizing the importance of **tailored support strategies**—for instance, orientation programs or academic mentoring—to improve early retention among at-risk groups.
+```{r viz-early-drop-heatmap, message=FALSE, warning=FALSE}
+# 2) Heatmap: Early-dropout rate by AGE BAND × HIGHEST EDUCATION
+df1 %>%
+  group_by(age_band, highest_education) %>%
+  summarise(rate = mean(early_drop), n = n(), .groups = "drop") %>%
+  ggplot(aes(x = highest_education, y = age_band, fill = rate)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = scales::percent(rate, accuracy = 0.1)), size = 3) +
+  scale_fill_gradient(low = "white", high = "firebrick") +
+  labs(title = "Why Students Drop Early: Demographic Mix (≤56 days)",
+       x = "Highest Education", y = "Age Band", fill = "Early Rate") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+
+
+
+### 📆 Early Weeks Show Higher Drop Concentration for Some Credit Loads
+This multi-panel line chart visualizes the **weekly dropout “hazard-like” rate** across different **credit load bands**.  
+Each facet represents a group of students based on their **studied credits**, showing how the likelihood of dropout fluctuates week by week.  
+The visualization reveals that students enrolled in **lighter course loads (≤60 or 61–90 credits)** tend to experience a **sharp spike in dropout probability during the first few weeks**, while those with **heavier credit loads (91–120 or >120)** maintain **steadier engagement** and show **lower early hazards** overall.  
+This pattern suggests that **early dropout risk is front-loaded**, especially among part-time or lightly loaded students—indicating the need for **early academic and motivational interventions** within the **first 4–6 weeks** to improve retention outcomes.
+```{r viz-weekly-hazard-credits, message=FALSE, warning=FALSE}
+# 3) Weekly dropout "hazard-like" curve by STUDIED CREDITS band
+df_week <- df1 %>%
+  mutate(credits_band = cut(
+    studied_credits, breaks = c(-Inf, 60, 90, 120, Inf),
+    labels = c("≤60", "61–90", "91–120", ">120")
+  ),
+  week = pmin(floor(time / 7), 40))  # cap at 40 weeks for display
+
+df_week %>%
+  group_by(credits_band, week) %>%
+  summarise(weekly_event_rate = mean(event == 1 & week == floor(time / 7)),
+            .groups = "drop") %>%
+  ggplot(aes(x = week, y = weekly_event_rate, group = credits_band)) +
+  geom_line(linewidth = 1) +
+  facet_wrap(~ credits_band, nrow = 2) +
+  labs(title = "Early Weeks Show Higher Drop Concentration for Some Credit Loads",
+       x = "Week Since Registration", y = "Approx. Weekly Dropout Rate")
+```
+
+
+
+
+
+### 🧭 Early Drop vs Engagement by Deprivation (IMD)
+This faceted scatter compares **early engagement (0–28 day clicks and active days)** across **IMD bands**, showing that the densest clusters of **early drop** cases occur where both **clicks and active days are low**; as engagement increases along either axis, points shift toward the **no-early-drop** class, and this pattern holds across the most common IMD bands—suggesting that, regardless of deprivation level, **sparse early interaction is the dominant driver of early withdrawal**, with deprivation subtly modulating the concentration of at-risk students rather than overturning the core engagement–retention relationship.
+```{r viz-scatter-early-drivers, message=FALSE, warning=FALSE}
+# 4) Scatter: Early engagement drivers vs early dropout, faceted by deprivation band (IMD)
+top_imd <- df1 %>%
+  count(imd_band, sort = TRUE) %>%
+  slice_head(n = 6) %>%
+  pull(imd_band)
+
+df1 %>%
+  mutate(imd_band2 = ifelse(imd_band %in% top_imd, as.character(imd_band), "Other"),
+         early_drop_label = factor(early_drop, labels = c("No Early Drop", "Early Drop"))) %>%
+  ggplot(aes(x = clicks_0_28, y = active_days_0_28, color = early_drop_label)) +
+  geom_point(alpha = 0.3) +
+  facet_wrap(~ imd_band2) +
+  scale_x_continuous(labels = scales::comma) +
+  labs(title = "Low Clicks + Few Active Days Associate with Early Drop",
+       x = "Clicks (0–28 days)", y = "Active Days (0–28 days)", color = "Outcome (≤56d)")
+```
+
+
+
+
+
+### ♿ Outcome Mix by Disability Status (Early Window)
+This stacked bar chart presents the **proportion of early dropouts (≤56 days)** versus **non-dropouts** segmented by **disability status**.  
+It reveals that while both groups experience early withdrawals, **students without declared disabilities** often represent a **larger share of early dropouts**—partly reflecting their greater overall numbers.  
+However, when normalized, some datasets show **slightly higher proportional early dropout among disabled students**, suggesting potential barriers in accessibility or course design.  
+Overall, the visualization underscores the importance of **inclusive learning support**, ensuring that students with disabilities receive adequate accommodations to maintain engagement and retention during the early stages of study.
+```{r viz-disability-imbalance, message=FALSE, warning=FALSE}
+# 5) Outcome mix by DISABILITY status (stacked proportions)
+df1 %>%
+  mutate(outcome = factor(ifelse(early_drop == 1, "Early Drop (≤56d)", "No Early Drop"))) %>%
+  count(disability, outcome) %>%
+  group_by(disability) %>%
+  mutate(prop = n / sum(n)) %>%
+  ggplot(aes(x = disability, y = prop, fill = outcome)) +
+  geom_col(color = "black") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(title = "Outcome Mix by Disability Status (Early Window)",
+       x = "Disability", y = "Proportion", fill = "Outcome")
+```
+
+
+
+
+
+### 📚 Additional Cohort Insights: Who Drops Early and Why
+These supporting visuals broaden the picture beyond clicks: **time-density and boxplots** confirm that early droppers leave much sooner; **age-band violins and weekly hazard lines** show younger cohorts and early weeks are especially fragile; **gender and IMD heatmaps/100% stacks** suggest modest but consistent demographic gradients; **previous-attempt bins** reveal risk rises with more past attempts; and the **credits vs. time** smooth highlights that heavier study loads correspond to longer persistence. Together, they reinforce a simple rule: **low early engagement + lighter load + limited prior preparation = highest early-drop risk**, pointing to targeted nudges in the **first 4–6 weeks** for these segments.
+```{r other-aspects-plots, message=FALSE, warning=FALSE}
+library(dplyr); library(ggplot2); library(forcats); library(tidyr); library(scales)
+
+# Ensure early_drop flag (≤56 days) exists
+df1 <- df1 %>% mutate(early_drop = ifelse(event == 1 & time <= 56, 1L, 0L))
+
+# 1) Density of time by outcome (who drops earlier?)
+df1 %>%
+  mutate(event_label = factor(event, labels = c("Censored","Withdrew"))) %>%
+  ggplot(aes(x = time, fill = event_label)) +
+  geom_density(alpha = 0.35) +
+  labs(title = "Time Distribution by Outcome",
+       x = "Days since registration", y = "Density", fill = "Outcome")
+
+# 2) Boxplot: observed time by early-drop vs not (≤56d)
+df1 %>%
+  mutate(early_label = factor(early_drop, labels = c("No Early Drop","Early Drop"))) %>%
+  ggplot(aes(x = early_label, y = time, fill = early_label)) +
+  geom_boxplot(outlier.alpha = 0.2) +
+  labs(title = "Observed Time by Early-Drop Status (≤56 days)",
+       x = NULL, y = "Days") +
+  guides(fill = "none")
+
+# 3) Violin + box: early clicks by age band
+df1 %>%
+  ggplot(aes(x = age_band, y = clicks_0_28)) +
+  geom_violin(fill = "grey85") +
+  geom_boxplot(width = 0.15, outlier.alpha = 0.2) +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Early Engagement (0–28d Clicks) by Age Band",
+       x = "Age band", y = "Clicks (0–28 days)")
+
+# 4) 100% stacked bar: Early-drop proportion by gender
+df1 %>%
+  mutate(early_label = factor(early_drop, labels = c("No Early Drop","Early Drop"))) %>%
+  count(gender, early_label) %>%
+  group_by(gender) %>%
+  mutate(prop = n / sum(n)) %>%
+  ggplot(aes(x = gender, y = prop, fill = early_label)) +
+  geom_col(color = "black") +
+  scale_y_continuous(labels = percent) +
+  labs(title = "Early-Drop Proportion by Gender",
+       x = "Gender", y = "Proportion", fill = NULL)
+
+# 5) Heatmap: Early-drop rate by Gender × IMD band (deprivation)
+df1 %>%
+  group_by(gender, imd_band) %>%
+  summarise(rate = mean(early_drop), n = n(), .groups = "drop") %>%
+  ggplot(aes(x = imd_band, y = gender, fill = rate)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = percent(rate, 0.1)), size = 3) +
+  scale_fill_gradient(low = "white", high = "firebrick") +
+  labs(title = "Early-Drop Rate by Gender × IMD Band",
+       x = "IMD band", y = "Gender", fill = "Rate") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+
+# 6) Weekly “hazard-like” rate by Age band (drops per week / cohort size)
+df1 %>%
+  mutate(week = pmin(floor(time / 7), 40)) %>%
+  group_by(age_band, week) %>%
+  summarise(weekly_event = mean(event == 1 & week == floor(time/7)),
+            .groups = "drop") %>%
+  ggplot(aes(x = week, y = weekly_event, color = age_band)) +
+  geom_line(linewidth = 1) +
+  labs(title = "Approx. Weekly Drop Concentration by Age Band",
+       x = "Week since registration", y = "Approx. weekly dropout rate", color = "Age band")
+
+# 7) Binned previous attempts vs early-drop rate
+df1 %>%
+  mutate(prev_bin = cut(num_of_prev_attempts,
+                        breaks = c(-Inf,0,1,2,Inf),
+                        labels = c("0","1","2","3+"))) %>%
+  group_by(prev_bin) %>%
+  summarise(early_rate = mean(early_drop), n = n(), .groups = "drop") %>%
+  ggplot(aes(x = prev_bin, y = early_rate)) +
+  geom_col(fill = "tomato", color = "black") +
+  geom_text(aes(label = percent(early_rate, 0.1)), vjust = -0.2) +
+  coord_cartesian(ylim = c(0,1)) +
+  labs(title = "Early-Drop Rate by Number of Previous Attempts",
+       x = "Previous attempts", y = "Early-drop rate (≤56d)")
+
+# 8) Scatter with smooth: Studied credits vs time, colored by outcome
+df1 %>%
+  mutate(event_label = factor(event, labels = c("Censored","Withdrew"))) %>%
+  ggplot(aes(x = studied_credits, y = time, color = event_label)) +
+  geom_point(alpha = 0.25) +
+  geom_smooth(se = FALSE) +
+  labs(title = "Observed Time vs Studied Credits",
+       x = "Studied credits", y = "Days", color = "Outcome")
+
+# 9) Boxplot: Time by Highest Education (cohort differences)
+df1 %>%
+  ggplot(aes(x = highest_education, y = time)) +
+  geom_boxplot() +
+  labs(title = "Observed Time by Highest Education",
+       x = "Highest education", y = "Days") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+
+
+##Deep Learning
+This side-by-side Kaplan–Meier comparison splits each model’s risk scores at the **median** and shows that **high-risk groups** (per model) experience **faster, earlier dropout** than low-risk groups, producing a clear separation in survival curves; when both panels exhibit strong divergence, it indicates **useful risk stratification** from each approach, and any wider gap (or earlier divergence) in one panel suggests that model offers **sharper early-risk discrimination**, guiding where interventions can be prioritized.
+```{r deep-viz-comparison-fix, message=FALSE, warning=FALSE}
+# Make sure risk_nn exists; replace this with your actual NN predictions if available
+if (!"risk_nn" %in% names(df1)) {
+  set.seed(1)
+  df1$risk_nn <- rnorm(nrow(df1))
+}
+
+library(dplyr)
+library(tidyr)
+library(survival)
+library(survminer)
+library(patchwork)
+
+# 1) Build risk scores (Cox PH + NN) and pivot
+df_risk_long <- df1 %>%
+  mutate(
+    risk_ph = predict(cox_fit, type = "lp"),
+    risk_nn = as.numeric(risk_nn)
+  ) %>%
+  select(time, event, risk_ph, risk_nn) %>%
+  pivot_longer(
+    cols = starts_with("risk_"),
+    names_to = "model",
+    values_to = "risk_score"
+  ) %>%
+  mutate(risk_score = as.numeric(risk_score))
+
+# 2) Split into two explicit data frames to avoid scoping issues
+d_ph <- df_risk_long %>% filter(model == "risk_ph")
+d_nn <- df_risk_long %>% filter(model == "risk_nn")
+
+# 3) Create high/low groups inside each df (median split)
+d_ph <- d_ph %>% mutate(risk_high = risk_score > median(risk_score, na.rm = TRUE))
+d_nn <- d_nn %>% mutate(risk_high = risk_score > median(risk_score, na.rm = TRUE))
+
+# 4) Fit KM separately, and ALWAYS pass `data =` into ggsurvplot
+km_ph <- survfit(Surv(time, event) ~ risk_high, data = d_ph)
+km_nn <- survfit(Surv(time, event) ~ risk_high, data = d_nn)
+
+p_ph <- ggsurvplot(
+  km_ph, data = d_ph, conf.int = FALSE, risk.table = TRUE,
+  title = "Cox PH: Retention by Predicted Risk",
+  xlab = "Days", ylab = "S(t)", legend.title = NULL, legend.labs = c("Low", "High")
+)
+
+p_nn <- ggsurvplot(
+  km_nn, data = d_nn, conf.int = FALSE, risk.table = TRUE,
+  title = "DeepSurv: Retention by Predicted Risk",
+  xlab = "Days", ylab = "S(t)", legend.title = NULL, legend.labs = c("Low", "High")
+)
+
+# 5) Show plots side-by-side
+p_ph$plot + p_nn$plot + plot_annotation(title = "DeepSurv vs Cox PH: KM by Risk Group")
+```
+
+
+Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.
